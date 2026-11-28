@@ -1,0 +1,75 @@
+*graphify-autocomplete.txt*   AI autocomplete powered by Graphify & active task context
+
+CONTENTS                                          *graphify-autocomplete-contents*
+
+  1. Introduction ........................... |graphify-autocomplete-intro|
+  2. Prerequisites .......................... |graphify-autocomplete-prereqs|
+  3. Setup .................................. |graphify-autocomplete-setup|
+  4. Commands ............................... |graphify-autocomplete-commands|
+  5. Active Task / Goal Files ............... |graphify-autocomplete-task|
+
+==============================================================================
+1. INTRODUCTION                                   *graphify-autocomplete-intro*
+
+graphify-autocomplete connects Neovim to an IDE-agnostic background Python
+server (`graphify_autocomplete_server`) that reads all Graphify-generated
+artifacts in `graphify-out/` alongside your current task context (`TASK.md`,
+`GOAL.md`, `SESSION.md`, etc.) to provide architecture-aware inline ghost text.
+
+==============================================================================
+2. PREREQUISITES                                 *graphify-autocomplete-prereqs*
+
+1. Run Graphify on your repository so `graphify-out/` exists.
+2. Install Graphify git hooks so `graphify-out/` stays fresh automatically:
+   >
+     graphify hook install
+<
+3. Set an LLM API key (for example `GEMINI_API_KEY`, `OPENAI_API_KEY`, or
+   `ANTHROPIC_API_KEY`), or point `base_url` to a local OpenAI-compatible
+   runtime such as Ollama.
+
+==============================================================================
+3. SETUP                                          *graphify-autocomplete-setup*
+
+In Lua (`lazy.nvim` example):
+>
+  require("graphify_autocomplete").setup({
+    provider = "gemini",
+    debounce_ms = 180,
+  })
+<
+
+Default insert-mode keymaps:
+  `<Tab>`       Accept full ghost text (falls back to normal `<Tab>`)
+  `<C-Right>`   Accept next word
+  `<M-l>`       Accept current line
+  `<C-]>`       Dismiss ghost text
+  `<M-\>`       Manually trigger completion
+
+==============================================================================
+4. COMMANDS                                    *graphify-autocomplete-commands*
+
+  `:GraphifyCompleteStart`     Start or attach to the background server
+  `:GraphifyCompleteStop`      Stop Neovim-managed background server
+  `:GraphifyCompleteStatus`    Show server and workspace graph stats
+  `:GraphifyCompleteContext`   Preview retrieved Graphify + task context
+  `:GraphifyCompleteReload`    Force-reload `graphify-out/` & task file
+  `:GraphifyCompleteToggle`    Toggle inline autocomplete on/off
+  `:GraphifyTask [file]`       Open or create active `TASK.md`
+  `:GraphifyGoal [file]`       Alias for `:GraphifyTask`
+  `:GraphifySession [file]`    Alias for `:GraphifyTask`
+
+==============================================================================
+5. ACTIVE TASK / GOAL FILES                       *graphify-autocomplete-task*
+
+The background server automatically watches and loads active developer focus
+files in priority order:
+  `.graphify/TASK.md`, `.graphify/SESSION.md`, `.graphify/GOAL.md`,
+  `TASK.md`, `SESSION.md`, `GOAL.md`, `FOCUS.md`,
+  `.graphify-task.md`, `.graphify-session.md`, `.graphify-goal.md`.
+
+Paste a JIRA ticket description, implementation plan, or constraints into
+`TASK.md` (or `GOAL.md` / `SESSION.md`) to steer completions toward your
+immediate work.
+
+vim:tw=78:ts=8:ft=help:norl:

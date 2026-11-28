@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "graphify-autocomplete-server"
+version = "0.1.0"
+description = "IDE-agnostic background AI autocomplete server powered by Graphify knowledge graphs and active task/goal context."
+readme = "../README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+dependencies = []
+
+[project.scripts]
+graphify-autocomplete-server = "graphify_autocomplete_server.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["graphify_autocomplete_server*"]
