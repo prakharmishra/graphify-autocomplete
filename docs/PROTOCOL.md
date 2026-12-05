@@ -29,7 +29,16 @@ Returns server version, active LLM provider/model, cache statistics, and all reg
       "edges": 1105,
       "documents": 9,
       "intent_file": "TASK.md",
-      "recent_files": ["api/gateway.py", "api/ratelimit.py"]
+      "recent_files": ["api/gateway.py", "api/ratelimit.py"],
+      "related_roots": [
+        {
+          "label": "order-service",
+          "path": "/Users/dev/order-service",
+          "graphify_dir": "graphify-out",
+          "graphify_available": true,
+          "nodes": 86
+        }
+      ]
     }
   }
 }
@@ -75,7 +84,8 @@ Returns server version, active LLM provider/model, cache statistics, and all reg
     "graph_nodes_used": ["handle_request", "TokenBucket.allow"],
     "docs_used": ["GRAPH_REPORT.md", "wiki/community_gateway.md"],
     "intent_file": "TASK.md",
-    "graphify_available": true
+    "graphify_available": true,
+    "related_nodes_used": ["order-service: CreateOrderRequest", "order-service: amount"]
   }
 }
 ```
@@ -87,6 +97,13 @@ Returns server version, active LLM provider/model, cache statistics, and all reg
 `POST /v1/context`
 
 Accepts the same request body as `/v1/complete` and returns the exact Graphify nodes, edges, `GRAPH_REPORT.md`/`wiki/` excerpts, and parsed `TASK.md`/`GOAL.md`/`SESSION.md` content selected for the cursor without invoking the LLM.
+
+When the workspace config lists `related_roots`, the response also includes:
+
+- `related_roots`: each sibling repo's label, resolved path, `graphify_available`, and node count. A missing checkout is reported here and is not searched.
+- `retrieved_related.rendered_text`: the matching symbols from those graphs (for example a server `CreateOrderRequest` and its fields) under a separate character budget from the open repo's graph. `retrieved_related.nodes` lists the same symbols as `order-service: CreateOrderRequest`.
+
+Related roots are read from `.graphify-autocomplete.json`, then `.graphify-autocomplete.local.json`, then `GRAPHIFY_AUTOCOMPLETE_RELATED_ROOTS`. They are not a field of this request.
 
 ---
 

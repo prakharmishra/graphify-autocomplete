@@ -91,6 +91,14 @@ local function setup_commands()
             tostring(winfo.documents or 0),
             tostring(winfo.intent_file or "none")
           )
+        local related = winfo.related_roots or {}
+        if #related > 0 then
+          local bits = {}
+          for _, root in ipairs(related) do
+            table.insert(bits, string.format("%s:%s", tostring(root.label or "?"), tostring(root.nodes or 0)))
+          end
+          msg = msg .. "\nRelated: " .. table.concat(bits, ", ")
+        end
       end
       vim.notify(msg, vim.log.levels.INFO)
     end)

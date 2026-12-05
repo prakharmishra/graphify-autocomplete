@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .graph_query import RetrievedGraphContext
 from .intent_reader import IntentContext
@@ -24,6 +24,7 @@ Rules:
 - Output ONLY the exact code/text to insert at `<CURSOR>`.
 - Do NOT wrap the output in markdown fences (no ```), do NOT explain, and do NOT repeat code already present immediately before or after `<CURSOR>`.
 - Follow the exact indentation, naming conventions, imports, and APIs shown in the Graphify context and surrounding file.
+- When the cursor is inside a type or request, follow field names and types from a matching symbol in a related project graph.
 - Align suggestions with the developer's active task/goal when relevant to the current cursor location.
 - If the cursor is in a comment or docstring, complete it naturally; otherwise emit valid code only.
 - Keep completions concise and idiomatic (prefer completing the current statement, block, or function cleanly)."""
@@ -62,6 +63,7 @@ def build_prompt(
     recent_files: Iterable[str] = (),
     max_prefix_chars: int = 6000,
     max_suffix_chars: int = 2000,
+    related_ctx: Optional[RetrievedGraphContext] = None,
 ) -> BuiltPrompt:
     sections: list[str] = []
 
@@ -73,6 +75,9 @@ def build_prompt(
 
     if graph_ctx.rendered_text:
         sections.append(f"## Graphify Codebase Context\n{graph_ctx.rendered_text}")
+
+    if related_ctx is not None and related_ctx.rendered_text:
+        sections.append(f"## Related Project Graphs\n{related_ctx.rendered_text}")
 
     recent_list = [f for f in recent_files if f and f != req.file_path]
     if recent_list:

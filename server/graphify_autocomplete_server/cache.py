@@ -17,6 +17,7 @@ class CacheEntry:
     docs_used: tuple[str, ...]
     graph_nodes_used: tuple[str, ...]
     intent_file: Optional[str]
+    related_nodes_used: tuple[str, ...] = ()
 
 
 class CompletionCache:
