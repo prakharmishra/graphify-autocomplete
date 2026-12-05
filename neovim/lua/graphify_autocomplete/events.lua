@@ -195,9 +195,32 @@ function M.inspect_context_popup()
         end
         table.insert(lines, "")
       end
+      if d.related_roots and #d.related_roots > 0 then
+        table.insert(lines, "## Related Project Graphs")
+        for _, root in ipairs(d.related_roots) do
+          table.insert(
+            lines,
+            string.format(
+              "- %s (%s): available=%s nodes=%s",
+              tostring(root.label),
+              tostring(root.path),
+              tostring(root.graphify_available),
+              tostring(root.nodes or 0)
+            )
+          )
+        end
+        table.insert(lines, "")
+      end
       if d.retrieved_graph and d.retrieved_graph.rendered_text then
         table.insert(lines, "## Retrieved Graph Context")
         for _, l in ipairs(vim.split(d.retrieved_graph.rendered_text, "\n", { plain = true })) do
+          table.insert(lines, l)
+        end
+        table.insert(lines, "")
+      end
+      if d.retrieved_related and d.retrieved_related.rendered_text and d.retrieved_related.rendered_text ~= "" then
+        table.insert(lines, "## Retrieved Related Context")
+        for _, l in ipairs(vim.split(d.retrieved_related.rendered_text, "\n", { plain = true })) do
           table.insert(lines, l)
         end
       end

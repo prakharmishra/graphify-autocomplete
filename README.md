@@ -16,7 +16,12 @@ Context-aware AI inline autocomplete powered by **Graphify** knowledge graphs an
    - Extracts ticket IDs, backticked symbols, and file paths to pull relevant Graphify nodes into autocomplete context—even before you type those symbols in the editor.
    - **Recommended filename:** `TASK.md` (or `.graphify/TASK.md` / `.graphify-task.md` when kept untracked), with full out-of-the-box support for `GOAL.md`, `SESSION.md`, and `FOCUS.md` (see [Naming & Discovery](#active-task-context-taskmd--goalmd--sessionmd)).
 
-3. **Reusable Server-Client Architecture**
+3. **Related Project Graphs (optional)**
+   - A workspace can list other repos in the same project (`related_roots` in `.graphify-autocomplete.json`).
+   - Autocomplete searches each sibling `graphify-out/` by the symbol at the cursor, then includes that symbol's 1-hop fields, so a frontend request class can follow the server-side type.
+   - The open repo stays the default. Sibling graphs are kept separate and use their own context budget.
+
+4. **Reusable Server-Client Architecture**
    - **`server/`**: IDE-agnostic Python background agent (`graphify_autocomplete_server`, zero required third-party dependencies, Python 3.9+) exposing an HTTP/JSON + SSE API (and optional Unix socket) documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
    - **`neovim/`**: Async non-blocking Neovim Lua plugin (`neovim/`) rendering inline ghost text via extmarks, pushing editor events (`BufEnter`, `BufWritePost`, `FocusGained`, `TextChangedI`), and auto-starting or attaching to the background daemon.
    - Designed so additional IDE adapters (VS Code, Zed, Emacs, JetBrains) can connect to the same background server later.
@@ -234,9 +239,28 @@ Place `.graphify-autocomplete.json` in your repository root to customize setting
 ```json
 {
   "graphify_dir": "graphify-out",
-  "intent_files": [".graphify/TASK.md", "TASK.md", "GOAL.md", "SESSION.md"]
+  "intent_files": [".graphify/TASK.md", "TASK.md", "GOAL.md", "SESSION.md"],
+  "related_roots": [
+    "../order-service",
+    { "path": "../api-gateway", "name": "api-gateway", "graphify_dir": "graphify-out" }
+  ]
 }
 ```
+
+`graphify_dir` and `intent_files` keep their previous meaning: where this repo's Graphify artifacts live, and which task notes to search. `related_roots` is optional. When it is omitted, autocomplete reads only this checkout.
+
+### Related project graphs
+
+Use `related_roots` when the type you are editing lives in another repo of the same project. A frontend `CreateOrderRequest` can then be completed from the matching class in `../order-service/graphify-out/`, including that class's 1-hop fields.
+
+- A string is a path to another repo root. An object can set `path`, a prompt `name`, and that repo's `graphify_dir`. A string entry uses this workspace's `graphify_dir` (default `graphify-out`).
+- Relative paths resolve from the open workspace. The open workspace itself is ignored, and duplicate resolved paths are skipped.
+- Each related repo keeps its own graph. Node ids are not merged across repos.
+- A missing directory, or a repo with no `graphify-out/`, stays listed in `/v1/health` as unavailable and is left out of retrieval.
+- Machine-specific paths go in an untracked `.graphify-autocomplete.local.json` using the same keys. Its `related_roots` are appended after the shared list. Other keys in the local file replace the shared value.
+- `GRAPHIFY_AUTOCOMPLETE_RELATED_ROOTS` (comma-separated paths) is appended the same way.
+
+Commit `.graphify-autocomplete.json` when every path in it is portable (`../order-service`, not an absolute home-directory path). Commit `graphify-out/` in each service repo so a fresh clone already has the graph the hooks refresh. Leave `.graphify-autocomplete.local.json` and per-developer task notes (`.graphify/TASK.md`, `.graphify-task.md`, `SESSION.md`) untracked.
 
 ---
 

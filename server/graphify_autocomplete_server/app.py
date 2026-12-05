@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from . import __version__
 from .cache import CacheEntry, CompletionCache, RequestTracker
-from .config import ServerConfig, load_workspace_overrides
+from .config import ServerConfig, load_workspace_overrides, resolve_related_roots
 from .graph_query import GraphRetriever, RetrievedGraphContext
 from .graphify_reader import GraphifyReader, GraphifySnapshot, normalize_rel_path
 from .intent_reader import IntentContext, IntentReader
@@ -30,6 +30,27 @@ from .watcher import EventBus, WorkspaceWatcher
 
 
 logger = logging.getLogger(__name__)
+
+
+def _graph_cache_version(
+    snapshot: GraphifySnapshot,
+    related: list[tuple[str, GraphifySnapshot]],
+) -> str:
+    """Fingerprint the open graph and every related graph so cache entries expire together."""
+    parts = [str(hash(snapshot.fingerprint))]
+    for label, rel_snap in related:
+        parts.append(f"{label}@{rel_snap.workspace_root}:{hash(rel_snap.fingerprint)}")
+    return "|".join(parts)
+
+
+@dataclass
+class RelatedGraphState:
+    """Graphify index for one other repository in the same project."""
+
+    label: str
+    root: Path
+    graphify_reader: GraphifyReader
+    last_snapshot: Optional[GraphifySnapshot] = None
 
 
 @dataclass
@@ -44,6 +65,7 @@ class WorkspaceState:
     last_snapshot: Optional[GraphifySnapshot] = None
     last_intent: Optional[IntentContext] = None
     explicit_intent_file: Optional[str] = None
+    related: list[RelatedGraphState] = field(default_factory=list)
 
     def ensure_loaded(self, force: bool = False) -> tuple[GraphifySnapshot, IntentContext]:
         with self.lock:
@@ -51,9 +73,19 @@ class WorkspaceState:
             intent = self.intent_reader.load(
                 explicit_path=self.explicit_intent_file, force=force
             )
+            for rel in self.related:
+                rel.last_snapshot = rel.graphify_reader.load(force=force)
             self.last_snapshot = snap
             self.last_intent = intent
             return snap, intent
+
+    def related_snapshots(self) -> list[tuple[str, GraphifySnapshot]]:
+        with self.lock:
+            loaded: list[tuple[str, GraphifySnapshot]] = []
+            for rel in self.related:
+                if rel.last_snapshot is not None:
+                    loaded.append((rel.label, rel.last_snapshot))
+            return loaded
 
     def record_file_focus(self, file_path: str) -> None:
         rel = normalize_rel_path(file_path, self.root)
@@ -115,6 +147,12 @@ class AutocompleteAgent:
                     if isinstance(intent_files_raw, list) and intent_files_raw
                     else self.config.intent_files
                 )
+                related_roots = resolve_related_roots(
+                    resolved,
+                    overrides,
+                    extra_paths=self.config.related_roots_env,
+                    default_graphify_dir=graphify_dir,
+                )
                 ws = WorkspaceState(
                     root=resolved,
                     graphify_reader=GraphifyReader(resolved, graphify_dir=graphify_dir),
@@ -123,9 +161,26 @@ class AutocompleteAgent:
                         candidate_files=intent_files,
                         max_chars=self.config.max_intent_chars,
                     ),
+                    related=[
+                        RelatedGraphState(
+                            label=root.label,
+                            root=root.path,
+                            graphify_reader=GraphifyReader(root.path, graphify_dir=root.graphify_dir),
+                        )
+                        for root in related_roots
+                    ],
                 )
                 snap, intent = ws.ensure_loaded(force=True)
                 self._workspaces[key] = ws
+                for rel in ws.related:
+                    rsnap = rel.last_snapshot
+                    logger.info(
+                        "Related graph %s at %s available=%s nodes=%s",
+                        rel.label,
+                        rel.root,
+                        rsnap.available if rsnap else False,
+                        rsnap.node_count if rsnap else 0,
+                    )
                 self.event_bus.publish(
                     "workspace.ready",
                     key,
@@ -135,6 +190,7 @@ class AutocompleteAgent:
                         "edges": snap.edge_count,
                         "documents": snap.document_count,
                         "intent_file": intent.file_path,
+                        "related_roots": self._related_status(ws),
                     },
                 )
             return ws
@@ -145,25 +201,37 @@ class AutocompleteAgent:
 
         for key, ws in workspaces:
             with ws.lock:
-                if ws.graphify_reader.has_changed():
+                local_changed = ws.graphify_reader.has_changed()
+                related_changed: list[RelatedGraphState] = []
+                snap = ws.last_snapshot
+                if local_changed:
                     snap = ws.graphify_reader.load(force=True)
                     ws.last_snapshot = snap
+                for rel in ws.related:
+                    if rel.graphify_reader.has_changed():
+                        rel.last_snapshot = rel.graphify_reader.load(force=True)
+                        related_changed.append(rel)
+                if local_changed or related_changed:
                     evicted = self.cache.invalidate_workspace(key)
+                    node_count = snap.node_count if snap else 0
+                    doc_count = snap.document_count if snap else 0
                     logger.info(
-                        "Reloaded Graphify artifacts for %s (nodes=%d, docs=%d, evicted=%d)",
+                        "Reloaded Graphify artifacts for %s (nodes=%d, docs=%d, related=%d, evicted=%d)",
                         key,
-                        snap.node_count,
-                        snap.document_count,
+                        node_count,
+                        doc_count,
+                        len(related_changed),
                         evicted,
                     )
                     self.event_bus.publish(
                         "graph.reloaded",
                         key,
                         {
-                            "nodes": snap.node_count,
-                            "edges": snap.edge_count,
-                            "documents": snap.document_count,
-                            "discovered_files": list(snap.discovered_files),
+                            "nodes": node_count,
+                            "edges": snap.edge_count if snap else 0,
+                            "documents": doc_count,
+                            "discovered_files": list(snap.discovered_files) if snap else [],
+                            "related": self._related_status(ws),
                         },
                     )
                 if ws.intent_reader.has_changed(ws.explicit_intent_file):
@@ -253,6 +321,7 @@ class AutocompleteAgent:
     def inspect_context(self, req: CompletionRequest) -> dict[str, Any]:
         ws = self.get_or_register_workspace(req.workspace_root)
         snap, intent = self._load_for_request(ws, req)
+        related = ws.related_snapshots()
         graph_ctx = self.retriever.retrieve(
             snapshot=snap,
             file_path=req.file_path,
@@ -260,6 +329,15 @@ class AutocompleteAgent:
             suffix=req.suffix,
             intent_tokens=intent.keywords,
             max_chars=self.config.max_graph_context_chars,
+        )
+        related_ctx = self.retriever.retrieve_related(
+            snapshots=related,
+            file_path=req.file_path,
+            prefix=req.prefix,
+            suffix=req.suffix,
+            intent_tokens=intent.keywords,
+            file_nodes=graph_ctx.file_nodes,
+            max_chars=self.config.max_related_graph_chars,
         )
         return {
             "workspace_root": str(ws.root),
@@ -287,6 +365,11 @@ class AutocompleteAgent:
                 "communities_matched": graph_ctx.communities_matched,
                 "rendered_text": graph_ctx.rendered_text,
             },
+            "related_roots": self._related_status(ws),
+            "retrieved_related": {
+                "nodes": list(related_ctx.tagged_labels),
+                "rendered_text": related_ctx.rendered_text,
+            },
         }
 
     def complete(self, req: CompletionRequest) -> dict[str, Any]:
@@ -298,8 +381,9 @@ class AutocompleteAgent:
 
         seq = self.tracker.begin(key, rel_file)
         snap, intent = self._load_for_request(ws, req)
+        related = ws.related_snapshots()
 
-        graph_version = str(hash(snap.fingerprint))
+        graph_version = _graph_cache_version(snap, related)
         intent_version = f"{intent.file_path}:{intent.mtime_ns}"
         cache_key = CompletionCache.make_key(
             workspace_root=key,
@@ -325,6 +409,7 @@ class AutocompleteAgent:
                     "docs_used": list(cached.docs_used),
                     "intent_file": cached.intent_file,
                     "graphify_available": snap.available,
+                    "related_nodes_used": list(cached.related_nodes_used),
                 },
             }
 
@@ -335,6 +420,15 @@ class AutocompleteAgent:
             suffix=req.suffix,
             intent_tokens=intent.keywords,
             max_chars=self.config.max_graph_context_chars,
+        )
+        related_ctx: RetrievedGraphContext = self.retriever.retrieve_related(
+            snapshots=related,
+            file_path=rel_file,
+            prefix=req.prefix,
+            suffix=req.suffix,
+            intent_tokens=intent.keywords,
+            file_nodes=graph_ctx.file_nodes,
+            max_chars=self.config.max_related_graph_chars,
         )
 
         if self.tracker.is_stale(key, rel_file, seq, req.request_id):
@@ -356,6 +450,7 @@ class AutocompleteAgent:
             recent_files=recent,
             max_prefix_chars=self.config.max_prefix_chars,
             max_suffix_chars=self.config.max_suffix_chars,
+            related_ctx=related_ctx,
         )
 
         max_tokens = req.max_tokens or self.config.default_max_tokens
@@ -386,6 +481,7 @@ class AutocompleteAgent:
             dict.fromkeys([*(n.label for n in graph_ctx.file_nodes), *(n.label for n in graph_ctx.neighbor_nodes)])
         )[:15]
         docs_used = tuple(graph_ctx.docs_used)
+        related_used = tuple(dict.fromkeys(related_ctx.tagged_labels))[:15]
 
         if cleaned:
             self.cache.put(
@@ -396,6 +492,7 @@ class AutocompleteAgent:
                     docs_used=docs_used,
                     graph_nodes_used=nodes_used,
                     intent_file=intent.file_path,
+                    related_nodes_used=related_used,
                 ),
             )
 
@@ -413,6 +510,7 @@ class AutocompleteAgent:
                 "docs_used": list(docs_used),
                 "intent_file": intent.file_path,
                 "graphify_available": snap.available,
+                "related_nodes_used": list(related_used),
             },
         }
 
@@ -432,6 +530,7 @@ class AutocompleteAgent:
                 "documents": snap.document_count if snap else 0,
                 "intent_file": intent.file_path if intent else None,
                 "recent_files": list(ws.recent_files),
+                "related_roots": self._related_status(ws),
             }
 
         return {
@@ -443,6 +542,21 @@ class AutocompleteAgent:
             "cache_entries": self.cache.size(),
             "workspaces": workspaces_info,
         }
+
+    def _related_status(self, ws: WorkspaceState) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for rel in ws.related:
+            snap = rel.last_snapshot
+            rows.append(
+                {
+                    "label": rel.label,
+                    "path": str(rel.root),
+                    "graphify_dir": rel.graphify_reader.graphify_dir_name,
+                    "graphify_available": bool(snap and snap.available),
+                    "nodes": snap.node_count if snap else 0,
+                }
+            )
+        return rows
 
     def _load_for_request(
         self, ws: WorkspaceState, req: CompletionRequest

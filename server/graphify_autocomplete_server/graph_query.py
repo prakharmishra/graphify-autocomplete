@@ -16,6 +16,21 @@ from .graphify_reader import (
 )
 
 
+_TYPE_KIND_MARKERS = (
+    "class",
+    "struct",
+    "interface",
+    "type",
+    "model",
+    "dto",
+    "record",
+    "enum",
+    "schema",
+    "message",
+    "trait",
+)
+
+
 @dataclass
 class RetrievedGraphContext:
     """Structured context extracted from Graphify artifacts for one completion."""
@@ -28,6 +43,28 @@ class RetrievedGraphContext:
     docs_used: list[str] = field(default_factory=list)
     communities_matched: list[str] = field(default_factory=list)
     rendered_text: str = ""
+    tagged_labels: list[str] = field(default_factory=list)
+
+
+def _is_type_kind(kind: str) -> bool:
+    low = (kind or "").lower()
+    return any(marker in low for marker in _TYPE_KIND_MARKERS)
+
+
+def _join_within_budget(blocks: list[str], max_chars: int) -> str:
+    out_parts: list[str] = []
+    used = 0
+    for block in blocks:
+        addition = block + "\n\n"
+        if used + len(addition) <= max_chars:
+            out_parts.append(block)
+            used += len(addition)
+            continue
+        remaining = max_chars - used
+        if remaining > 180:
+            out_parts.append(block[: remaining - 4] + "\n...")
+        break
+    return "\n\n".join(out_parts).strip()
 
 
 def _format_node(node: GraphNode) -> str:
@@ -52,6 +89,47 @@ def _format_edge(edge: GraphEdge, nodes_by_id: dict[str, GraphNode]) -> str:
     dst_name = dst.label if dst else edge.target
     dst_file = f" ({dst.source_file})" if dst and dst.source_file else ""
     return f"- {src_name} --[{edge.relation} | {edge.confidence}]--> {dst_name}{dst_file}"
+
+
+def _format_related_node(repo_label: str, node: GraphNode) -> str:
+    loc = node.source_file
+    if loc and node.line:
+        loc = f"{loc}:{node.line}"
+    parts = [f"- {repo_label}: `{node.label}` ({node.kind})"]
+    if loc:
+        parts.append(f"[{loc}]")
+    if node.summary:
+        summary = node.summary.replace("\n", " ")[:140]
+        parts.append(f"— {summary}")
+    return " ".join(parts)
+
+
+def _score_related_node(
+    node: GraphNode,
+    query_tokens: set[str],
+    exact_labels: set[str],
+    active_stem: str,
+) -> float:
+    """Rank a node from another repo against the cursor and active-file symbols.
+
+    An exact label match outranks a partial token hit. Type-like kinds get a
+    further boost, and a matching source basename is a smaller extra signal.
+    Nodes with no label or token overlap are not candidates.
+    """
+    label_low = node.label.lower()
+    node_tokens = set(tokenize_identifiers(f"{node.label} {node.id}"))
+    overlap = node_tokens & query_tokens
+    exact = label_low in exact_labels or label_low in query_tokens
+    if not exact and not overlap:
+        return 0.0
+    score = 20.0 if exact else 0.0
+    score += 2.0 * len(overlap)
+    if _is_type_kind(node.kind):
+        score += 4.0
+    stem = Path(node.source_file).stem.lower() if node.source_file else ""
+    if active_stem and stem == active_stem:
+        score += 2.0
+    return score
 
 
 class GraphRetriever:
@@ -237,6 +315,106 @@ class GraphRetriever:
             rendered_text=rendered,
         )
 
+    def retrieve_related(
+        self,
+        snapshots: list[tuple[str, GraphifySnapshot]],
+        file_path: str,
+        prefix: str,
+        suffix: str = "",
+        intent_tokens: Iterable[str] = (),
+        file_nodes: Optional[list[GraphNode]] = None,
+        max_chars: int = 2500,
+    ) -> RetrievedGraphContext:
+        """Find matching types in other repositories and include their 1-hop structure.
+
+        Graphs stay separate: node ids are only meaningful inside one snapshot.
+        """
+        usable = [(label, snap) for label, snap in snapshots if snap.available and snap.nodes_by_id]
+        if not usable or max_chars <= 0:
+            return RetrievedGraphContext()
+
+        active_nodes = list(file_nodes or [])
+        tail_prefix = "\n".join(prefix.splitlines()[-40:])
+        head_suffix = "\n".join(suffix.splitlines()[:15])
+        file_label_tokens: list[str] = []
+        exact_labels: set[str] = set()
+        for node in active_nodes:
+            exact_labels.add(node.label.lower())
+            file_label_tokens.extend(tokenize_identifiers(node.label))
+        query_tokens = list(
+            dict.fromkeys(
+                [
+                    *tokenize_identifiers(f"{tail_prefix}\n{head_suffix}"),
+                    *intent_tokens,
+                    *file_label_tokens,
+                ]
+            )
+        )
+        query_set = set(query_tokens[:80])
+        active_stem = Path(file_path).stem.lower() if file_path else ""
+
+        matched: list[GraphNode] = []
+        neighbors: list[GraphNode] = []
+        edges: list[GraphEdge] = []
+        tagged: list[str] = []
+        blocks: list[str] = []
+
+        for repo_label, snapshot in usable:
+            ranked: list[tuple[float, GraphNode]] = []
+            for node in snapshot.nodes_by_id.values():
+                score = _score_related_node(node, query_set, exact_labels, active_stem)
+                if score > 0:
+                    ranked.append((score, node))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            seeds = [node for _, node in ranked[:5]]
+            if not seeds:
+                continue
+
+            seed_ids = {node.id for node in seeds}
+            selected_ids = set(seed_ids)
+            repo_neighbors: list[GraphNode] = []
+            repo_edges: list[GraphEdge] = []
+            for seed in seeds:
+                hop_count = 0
+                incident = list(snapshot.outgoing.get(seed.id, ())) + list(snapshot.incoming.get(seed.id, ()))
+                for edge in incident:
+                    other_id = edge.target if edge.source == seed.id else edge.source
+                    other = snapshot.nodes_by_id.get(other_id)
+                    if other is None:
+                        continue
+                    if other_id not in selected_ids and hop_count < 8:
+                        repo_neighbors.append(other)
+                        selected_ids.add(other_id)
+                        hop_count += 1
+                    if other_id in selected_ids or other_id in seed_ids:
+                        repo_edges.append(edge)
+                    if hop_count >= 8 and len(repo_edges) >= 8:
+                        break
+                if len(repo_neighbors) >= 16:
+                    break
+
+            lines = [f"### {repo_label}"]
+            lines.extend(_format_related_node(repo_label, node) for node in seeds)
+            lines.extend(_format_related_node(repo_label, node) for node in repo_neighbors[:16])
+            if repo_edges:
+                lines.append("Relationships:")
+                lines.extend(_format_edge(edge, snapshot.nodes_by_id) for edge in repo_edges[:8])
+            blocks.append("\n".join(lines))
+
+            matched.extend(seeds)
+            neighbors.extend(repo_neighbors[:16])
+            edges.extend(repo_edges[:8])
+            tagged.extend(f"{repo_label}: {node.label}" for node in seeds)
+            tagged.extend(f"{repo_label}: {node.label}" for node in repo_neighbors[:16])
+
+        return RetrievedGraphContext(
+            file_nodes=matched,
+            neighbor_nodes=neighbors,
+            relevant_edges=edges,
+            rendered_text=_join_within_budget(blocks, max_chars),
+            tagged_labels=tagged,
+        )
+
     def _render_context(
         self,
         snapshot: GraphifySnapshot,
@@ -279,18 +457,4 @@ class GraphRetriever:
             lines.extend(_format_node(n) for n in god_nodes[:5])
             blocks.append("\n".join(lines))
 
-        # Assemble within max_chars budget
-        out_parts: list[str] = []
-        used = 0
-        for block in blocks:
-            addition = block + "\n\n"
-            if used + len(addition) <= max_chars:
-                out_parts.append(block)
-                used += len(addition)
-            else:
-                remaining = max_chars - used
-                if remaining > 180:
-                    out_parts.append(block[: remaining - 4] + "\n...")
-                break
-
-        return "\n\n".join(out_parts).strip()
+        return _join_within_budget(blocks, max_chars)
